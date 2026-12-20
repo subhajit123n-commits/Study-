@@ -1,0 +1,29 @@
+<resources>
+    <string name="app_name">VocabMaster</string>
+    <string name="app_subtitle">EN–BN • Target 2,500 Words (100 Sets)</string>
+    <string name="nav_home">Home</string>
+    <string name="nav_learn">Learn</string>
+    <string name="nav_quiz">Quiz</string>
+    <string name="nav_revision">Revision</string>
+    <string name="nav_dictionary">Dictionary</string>
+    <string name="nav_progress">Progress</string>
+    <string name="action_start_learning">Start Learning</string>
+    <string name="action_take_quiz">Take Quiz</string>
+    <string name="action_back">Back</string>
+    <string name="action_next_question">Next Question</string>
+    <string name="action_retry_quiz">Try Again</string>
+    <string name="action_i_know">I Know</string>
+    <string name="action_dont_know">Don\'t Know</string>
+    <string name="action_difficult">Difficult</string>
+    <string name="cd_toggle_theme">Toggle light or dark theme</string>
+    <string name="cd_listen_pronunciation">Listen to pronunciation</string>
+    <string name="cd_favourite_toggle">Toggle favourite word</string>
+    <string name="cd_back_button">Go back</string>
+    <string name="cd_hero_banner">Vocabulary mastery editorial banner</string>
+    <string name="cd_concept_artwork">Visual concept illustration for vocabulary word</string>
+    <string name="search_placeholder">Search English, বাংলা, synonym or antonym…</string>
+    <string name="empty_revision_title">Your Revision Queue is Clear</string>
+    <string name="empty_revision_body">Mark words as Difficult, Don\'t Know, or Favourite while studying to practice them here with spaced repetition.</string>
+    <string name="empty_search_title">No Matching Words Found</string>
+    <string name="empty_search_body">Try another English word, Bengali meaning, synonym, or clear your difficulty filter.</string>
+</resources>

@@ -1,0 +1,6 @@
+{
+  "name": "VocabMaster",
+  "description": "Offline-first English to Bengali vocabulary builder with IPA, Bengali pronunciations, audio speed control, quizzes, spaced repetition revision, and dictionary search.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

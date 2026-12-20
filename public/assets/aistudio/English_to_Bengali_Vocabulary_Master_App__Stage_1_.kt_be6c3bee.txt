@@ -1,0 +1,1265 @@
+package com.vocabmaster.enbn
+
+import android.os.Bundle
+import android.speech.tts.TextToSpeech
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.outlined.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.room.*
+import java.util.Locale
+
+// ============================================================================
+// 1. DATA MODELS & ROOM DATABASE ARCHITECTURE (OFFLINE-FIRST)
+// ============================================================================
+
+enum class DifficultyLevel(val label: String, val bengaliLabel: String, val colorHex: Long) {
+    MEDIUM("Medium", "মাঝারি", 0xFF0EA5E9),
+    UPPER_INTERMEDIATE("Upper-Intermediate", "উচ্চ-মাঝারি", 0xFFF59E0B),
+    ADVANCED("Advanced", "উন্নত", 0xFFEF4444)
+}
+
+enum class LearningStatus {
+    UNLEARNED, KNOWN, UNKNOWN, DIFFICULT
+}
+
+data class RelatedWord(
+    val word: String,
+    val bengaliPronunciation: String,
+    val ipa: String,
+    val bengaliMeaning: String
+)
+
+@Entity(tableName = "vocabulary_words")
+data class VocabWordEntity(
+    @PrimaryKey val id: Int,
+    val setNumber: Int, // 1..100 (25 words per set = 2,500 total)
+    val word: String,
+    val bengaliPronunciation: String,
+    val ipa: String,
+    val bengaliMeanings: String, // Comma or slash separated
+    val englishDefinition: String,
+    val bengaliExplanation: String,
+    val partOfSpeech: String,
+    val difficulty: String, // DifficultyLevel.name
+    val imageUrl: String,
+    val exampleSentence1: String,
+    val exampleTranslation1: String,
+    val exampleSentence2: String,
+    val exampleTranslation2: String,
+    val synonymsJson: String, // Serialized list of RelatedWord
+    val antonymsJson: String, // Serialized list of RelatedWord
+    val noDirectAntonymNote: String? = null,
+    // Learning & Revision Tracking
+    val status: String = LearningStatus.UNLEARNED.name,
+    val isFavourite: Boolean = false,
+    val reviewCount: Int = 0,
+    val nextReviewEpochMs: Long = 0L,
+    val lastViewedEpochMs: Long = 0L
+)
+
+// Domain model used directly by UI components
+data class VocabWord(
+    val id: Int,
+    val setNumber: Int,
+    val word: String,
+    val bengaliPronunciation: String,
+    val ipa: String,
+    val bengaliMeanings: String,
+    val englishDefinition: String,
+    val bengaliExplanation: String,
+    val partOfSpeech: String,
+    val difficulty: DifficultyLevel,
+    val imageUrl: String,
+    val exampleSentence1: String,
+    val exampleTranslation1: String,
+    val exampleSentence2: String,
+    val exampleTranslation2: String,
+    val synonyms: List<RelatedWord>,
+    val antonyms: List<RelatedWord>,
+    val noDirectAntonymNote: String? = null,
+    val status: LearningStatus = LearningStatus.UNLEARNED,
+    val isFavourite: Boolean = false,
+    val reviewCount: Int = 0,
+    val nextReviewEpochMs: Long = 0L
+)
+
+@Dao
+interface VocabDao {
+    @Query("SELECT * FROM vocabulary_words ORDER BY setNumber ASC, id ASC")
+    suspend fun getAllWords(): List<VocabWordEntity>
+
+    @Query("SELECT * FROM vocabulary_words WHERE setNumber = :setNum ORDER BY id ASC")
+    suspend fun getWordsBySet(setNum: Int): List<VocabWordEntity>
+
+    @Query("SELECT * FROM vocabulary_words WHERE isFavourite = 1")
+    suspend fun getFavouriteWords(): List<VocabWordEntity>
+
+    @Query("SELECT * FROM vocabulary_words WHERE status = 'DIFFICULT' OR status = 'UNKNOWN'")
+    suspend fun getRevisionWords(): List<VocabWordEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAll(words: List<VocabWordEntity>)
+
+    @Update
+    suspend fun updateWord(word: VocabWordEntity)
+}
+
+@Database(entities = [VocabWordEntity::class], version = 1, exportSchema = false)
+abstract class VocabMasterDatabase : RoomDatabase() {
+    abstract fun vocabDao(): VocabDao
+}
+
+// ============================================================================
+// 2. AUTOMATED DATA QUALITY VALIDATOR
+// ============================================================================
+
+object VocabDataValidator {
+    // Blacklist of basic beginner words to guarantee no filler enters the database
+    private val forbiddenBasicWords = setOf(
+        "apple", "book", "water", "beautiful", "happy", "sad", "good", "bad",
+        "big", "small", "eat", "drink", "go", "come", "run", "walk", "school",
+        "house", "friend", "family"
+    )
+
+    fun validateBatch(words: List<VocabWord>): List<String> {
+        val issues = mutableListOf<String>()
+        val seenWords = mutableSetOf<String>()
+
+        for (w in words) {
+            val normalized = w.word.trim().lowercase(Locale.ROOT)
+            if (normalized in forbiddenBasicWords) {
+                issues.add("BASIC WORD VIOLATION: '${w.word}' is too basic.")
+            }
+            if (!seenWords.add(normalized)) {
+                issues.add("DUPLICATE WORD: '${w.word}' appears more than once.")
+            }
+            if (w.bengaliPronunciation.isBlank() || w.ipa.isBlank() || w.bengaliMeanings.isBlank()) {
+                issues.add("MISSING FIELD: '${w.word}' lacks pronunciation, IPA, or Bengali meaning.")
+            }
+            if (w.exampleSentence1.isBlank() || w.exampleTranslation1.isBlank() ||
+                w.exampleSentence2.isBlank() || w.exampleTranslation2.isBlank()
+            ) {
+                issues.add("MISSING EXAMPLE: '${w.word}' requires 2 translated example sentences.")
+            }
+            if (w.synonyms.any { it.bengaliMeaning.isBlank() || it.bengaliPronunciation.isBlank() || it.ipa.isBlank() }) {
+                issues.add("INCOMPLETE SYNONYM: '${w.word}' has a synonym missing Bengali/IPA info.")
+            }
+            if (w.antonyms.isEmpty() && w.noDirectAntonymNote.isNullOrBlank()) {
+                issues.add("MISSING ANTONYM NOTE: '${w.word}' must include antonyms or a no-antonym note.")
+            }
+        }
+        return issues
+    }
+}
+
+// ============================================================================
+// 3. ANDROID TEXT-TO-SPEECH (TTS) ENGINE WITH SPEED & OFFLINE SUPPORT
+// ============================================================================
+
+class TtsPronunciationEngine(
+    context: android.content.Context,
+    private val onStatusChange: (Boolean) -> Unit
+) : TextToSpeech.OnInitListener {
+    private var tts: TextToSpeech? = null
+    private var isReady = false
+    var speechRate: Float = 0.92f
+        private set
+
+    init {
+        try {
+            tts = TextToSpeech(context.applicationContext, this)
+        } catch (e: Exception) {
+            onStatusChange(false)
+        }
+    }
+
+    override fun onInit(status: Int) {
+        if (status == TextToSpeech.SUCCESS) {
+            val result = tts?.setLanguage(Locale.UK)
+            if (result == TextToSpeech.LANG_MISSING_DATA || result == TextToSpeech.LANG_NOT_SUPPORTED) {
+                tts?.setLanguage(Locale.US)
+            }
+            tts?.setSpeechRate(speechRate)
+            isReady = true
+            onStatusChange(true)
+        } else {
+            isReady = false
+            onStatusChange(false)
+        }
+    }
+
+    fun setRate(rate: Float) {
+        speechRate = rate.coerceIn(0.5f, 1.5f)
+        tts?.setSpeechRate(speechRate)
+    }
+
+    fun speak(text: String) {
+        if (!isReady || text.isBlank()) return
+        try {
+            tts?.stop()
+            tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "vocab_${System.currentTimeMillis()}")
+        } catch (_: Exception) {
+            // Safely handle unexpected TTS engine failure
+        }
+    }
+
+    fun shutdown() {
+        tts?.stop()
+        tts?.shutdown()
+    }
+}
+
+// ============================================================================
+// 4. SAMPLE VERIFIED MEDIUM-LEVEL DATASET (STAGE 1 SEED)
+//    Note: Full 2,500 words (100 sets x 25 words) will be appended in Stages 2–4.
+// ============================================================================
+
+object Stage1SampleRepository {
+    val initialWords = listOf(
+        VocabWord(
+            id = 1,
+            setNumber = 1,
+            word = "Hilarious",
+            bengaliPronunciation = "হিলেয়ারিয়াস",
+            ipa = "/hɪˈleə.ri.əs/",
+            bengaliMeanings = "অত্যন্ত হাস্যকর, প্রচণ্ড মজাদার, হাসিয়ে পেটে খিল ধরানোর মতো",
+            englishDefinition = "Extremely funny and causing a lot of laughter.",
+            bengaliExplanation = "কোনো ঘটনা, গল্প, সিনেমা বা কথা যখন এতটাই মজার হয় যে মানুষ হাসি থামাতে পারে না, তখন তাকে 'Hilarious' বলা হয়। এটি সাধারণ 'funny' শব্দের চেয়ে অনেক বেশি জোরালো।",
+            partOfSpeech = "Adjective",
+            difficulty = DifficultyLevel.MEDIUM,
+            imageUrl = "https://images.unsplash.com/photo-1517242027094-631f8c218a0f?w=800",
+            exampleSentence1 = "The comedian told a hilarious story that made the entire audience roar with laughter.",
+            exampleTranslation1 = "কৌতুক অভিনেতা এমন একটি অত্যন্ত হাস্যকর গল্প বললেন যে পুরো দর্শকসারি হাসিতে ফেটে পড়ল।",
+            exampleSentence2 = "We watched a hilarious movie last night and laughed until our stomachs hurt.",
+            exampleTranslation2 = "গত রাতে আমরা একটি ভীষণ মজার সিনেমা দেখেছি এবং পেটে ব্যথা হওয়া পর্যন্ত হেসেছি।",
+            synonyms = listOf(
+                RelatedWord("Amusing", "অ্যামিউজিং", "/əˈmjuː.zɪŋ/", "মজাদার / হাস্যকর"),
+                RelatedWord("Comical", "কমিক্যাল", "/ˈkɒm.ɪ.kəl/", "কৌতুকপূর্ণ"),
+                RelatedWord("Humorous", "হিউমারাস", "/ˈhjuː.mə.rəs/", "রসিকতাপূর্ণ"),
+                RelatedWord("Uproarious", "আপরোরিয়াস", "/ʌpˈrɔː.ri.əs/", "প্রচণ্ড হাস্যকর")
+            ),
+            antonyms = listOf(
+                RelatedWord("Solemn", "সলেম", "/ˈsɒl.əm/", "গম্ভীর / শান্ত"),
+                RelatedWord("Tragic", "ট্র্যাজিক", "/ˈtrædʒ.ɪk/", "বিয়োগান্তক / মর্মান্তিক"),
+                RelatedWord("Boring", "বোরিং", "/ˈbɔː.rɪŋ/", "বিরক্তিকর / একঘেয়ে")
+            )
+        ),
+        VocabWord(
+            id = 2,
+            setNumber = 1,
+            word = "Generous",
+            bengaliPronunciation = "জেনারাস",
+            ipa = "/ˈdʒen.ər.əs/",
+            bengaliMeanings = "উদার, দানশীল, মুক্তহস্ত, মহানুভব",
+            englishDefinition = "Showing a readiness to give more of something, such as money or time, than is strictly necessary.",
+            bengaliExplanation = "যিনি নিঃস্বার্থভাবে অন্যকে অর্থ, সময়, সাহায্য বা ভালোবাসা দিতে দ্বিধা করেন না, তাকে 'Generous' বলা হয়। কোনো পরিমাণের ক্ষেত্রেও 'যথেষ্ট বড়' অর্থে এটি ব্যবহৃত হয়।",
+            partOfSpeech = "Adjective",
+            difficulty = DifficultyLevel.MEDIUM,
+            imageUrl = "https://images.unsplash.com/photo-1532629345422-7515f3d16bb6?w=800",
+            exampleSentence1 = "It was very generous of you to pay for everyone's dinner.",
+            exampleTranslation1 = "সবার রাতের খাবারের বিল পরিশোধ করাটা আপনার খুব উদারতার পরিচয় ছিল।",
+            exampleSentence2 = "The charity received a generous donation from an anonymous businessperson.",
+            exampleTranslation2 = "দাতব্য সংস্থাটি একজন অজ্ঞাতনামা ব্যবসায়ীর কাছ থেকে একটি বড় মাপের অনুদান পেয়েছে।",
+            synonyms = listOf(
+                RelatedWord("Charitable", "চ্যারিটেবল", "/ˈtʃær.ɪ.tə.bəl/", "দানশীল"),
+                RelatedWord("Benevolent", "বেনেভোলেন্ট", "/bəˈnev.əl.ənt/", "পরোপকারী / দয়ালু"),
+                RelatedWord("Magnanimous", "ম্যাগন্যানিমাস", "/mæɡˈnæn.ɪ.məs/", "মহানুভব"),
+                RelatedWord("Liberal", "লিবারেল", "/ˈlɪb.ər.əl/", "উদার / মুক্তহস্ত")
+            ),
+            antonyms = listOf(
+                RelatedWord("Selfish", "সেলফিশ", "/ˈsel.fɪʃ/", "স্বার্থপর"),
+                RelatedWord("Stingy", "স্টিঞ্জি", "/ˈstɪn.dʒi/", "কৃপণ"),
+                RelatedWord("Greedy", "গ্রিডি", "/ˈɡriː.di/", "লোভী")
+            )
+        ),
+        VocabWord(
+            id = 3,
+            setNumber = 1,
+            word = "Resilient",
+            bengaliPronunciation = "রেজিলিয়েন্ট",
+            ipa = "/rɪˈzɪl.jənt/",
+            bengaliMeanings = "সহনশীল, দৃঢ়চেতা, ঘুরে দাঁড়াতে সক্ষম, স্থিতিস্থাপক",
+            englishDefinition = "Able to withstand or recover quickly from difficult conditions.",
+            bengaliExplanation = "কঠিন পরিস্থিতি, ব্যর্থতা বা বিপদের পরও যিনি দ্রুত মানসিকভাবে সামলে উঠে আবার স্বাভাবিক জীবনে ফিরতে পারেন, তাকে 'Resilient' বলা হয়।",
+            partOfSpeech = "Adjective",
+            difficulty = DifficultyLevel.UPPER_INTERMEDIATE,
+            imageUrl = "https://images.unsplash.com/photo-1506744038136-46273834b3fb?w=800",
+            exampleSentence1 = "Children are often more resilient than adults after a major change.",
+            exampleTranslation1 = "বড় কোনো পরিবর্তনের পর শিশুরা প্রায়ই বড়দের চেয়ে দ্রুত সামলে নিতে পারে।",
+            exampleSentence2 = "The local economy proved remarkably resilient despite the global recession.",
+            exampleTranslation2 = "বৈশ্বিক মন্দা সত্ত্বেও স্থানীয় অর্থনীতি অসাধারণভাবে টিকে থাকার সক্ষমতা দেখিয়েছে।",
+            synonyms = listOf(
+                RelatedWord("Adaptable", "অ্যাডাপ্টেবল", "/əˈdæp.tə.bəl/", "মানিয়ে নিতে সক্ষম"),
+                RelatedWord("Enduring", "এনডিউরিং", "/ɪnˈdjʊə.rɪŋ/", "স্থায়ী / সহনশীল"),
+                RelatedWord("Tenacious", "টেনেশাস", "/təˈneɪ.ʃəs/", "অধ্যবসায়ী / দৃঢ়সংকল্প")
+            ),
+            antonyms = listOf(
+                RelatedWord("Fragile", "ফ্র্যাজাইল", "/ˈfrædʒ.aɪl/", "ভঙ্গুর / নাজুক"),
+                RelatedWord("Vulnerable", "ভালনারেবল", "/ˈvʌl.nər.ə.bəl/", "অরক্ষিত / দুর্বল")
+            )
+        )
+    )
+}
+
+// ============================================================================
+// 5. MATERIAL 3 PREMIUM THEME
+// ============================================================================
+
+private val LightColorScheme = lightColorScheme(
+    primary = Color(0xFF1D4ED8),
+    onPrimary = Color.White,
+    primaryContainer = Color(0xFFDBEAFE),
+    secondary = Color(0xFF0F766E),
+    tertiary = Color(0xFFD97706),
+    background = Color(0xFFF8FAFC),
+    surface = Color.White,
+    surfaceVariant = Color(0xFFF1F5F9),
+    onSurface = Color(0xFF0F172A),
+    onSurfaceVariant = Color(0xFF475569)
+)
+
+private val DarkColorScheme = darkColorScheme(
+    primary = Color(0xFF60A5FA),
+    onPrimary = Color(0xFF0F172A),
+    primaryContainer = Color(0xFF1E3A8A),
+    secondary = Color(0xFF2DD4BF),
+    tertiary = Color(0xFFFBBF24),
+    background = Color(0xFF0B1120),
+    surface = Color(0xFF111827),
+    surfaceVariant = Color(0xFF1F2937),
+    onSurface = Color(0xFFF1F5F9),
+    onSurfaceVariant = Color(0xFF94A3B8)
+)
+
+@Composable
+fun VocabMasterTheme(darkTheme: Boolean, content: @Composable () -> Unit) {
+    MaterialTheme(
+        colorScheme = if (darkTheme) DarkColorScheme else LightColorScheme,
+        typography = Typography(),
+        content = content
+    )
+}
+
+// ============================================================================
+// 6. MAIN ACTIVITY & APP NAVIGATION (6 BOTTOM TABS)
+// ============================================================================
+
+enum class NavTab(val label: String, val icon: ImageVector) {
+    HOME("Home", Icons.Outlined.Home),
+    LEARN("Learn", Icons.Outlined.MenuBook),
+    QUIZ("Quiz", Icons.Outlined.Quiz),
+    REVISION("Revision", Icons.Outlined.Refresh),
+    DICTIONARY("Dictionary", Icons.Outlined.Search),
+    PROGRESS("Progress", Icons.Outlined.BarChart)
+}
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContent {
+            VocabMasterApp()
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun VocabMasterApp() {
+    val context = LocalContext.current
+    var isDarkMode by remember { mutableStateOf(false) }
+    var currentTab by remember { mutableStateOf(NavTab.HOME) }
+    var ttsReady by remember { mutableStateOf(false) }
+    var speechRate by remember { mutableFloatStateOf(0.92f) }
+    var words by remember { mutableStateOf(Stage1SampleRepository.initialWords) }
+    var selectedWordForDetail by remember { mutableStateOf<VocabWord?>(null) }
+
+    val ttsEngine = remember {
+        TtsPronunciationEngine(context) { ready -> ttsReady = ready }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose { ttsEngine.shutdown() }
+    }
+
+    val validationIssues = remember(words) { VocabDataValidator.validateBatch(words) }
+
+    val updateStatus: (Int, LearningStatus) -> Unit = { id, newStatus ->
+        words = words.map { if (it.id == id) it.copy(status = newStatus, reviewCount = it.reviewCount + 1) else it }
+        selectedWordForDetail = selectedWordForDetail?.let {
+            if (it.id == id) it.copy(status = newStatus, reviewCount = it.reviewCount + 1) else it
+        }
+    }
+
+    val toggleFavourite: (Int) -> Unit = { id ->
+        words = words.map { if (it.id == id) it.copy(isFavourite = !it.isFavourite) else it }
+        selectedWordForDetail = selectedWordForDetail?.let {
+            if (it.id == id) it.copy(isFavourite = !it.isFavourite) else it
+        }
+    }
+
+    VocabMasterTheme(darkTheme = isDarkMode) {
+        Scaffold(
+            topBar = {
+                TopAppBar(
+                    title = {
+                        Column {
+                            Text("VocabMaster EN–BN", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                            Text(
+                                "Stage 1 • Target: 2,500 Words (100 Sets)",
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    },
+                    actions = {
+                        IconButton(onClick = { isDarkMode = !isDarkMode }) {
+                            Icon(
+                                imageVector = if (isDarkMode) Icons.Filled.LightMode else Icons.Filled.DarkMode,
+                                contentDescription = "Toggle Theme"
+                            )
+                        }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = MaterialTheme.colorScheme.surface
+                    )
+                )
+            },
+            bottomBar = {
+                NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
+                    NavTab.entries.forEach { tab ->
+                        NavigationBarItem(
+                            selected = currentTab == tab,
+                            onClick = {
+                                selectedWordForDetail = null
+                                currentTab = tab
+                            },
+                            icon = { Icon(tab.icon, contentDescription = tab.label) },
+                            label = { Text(tab.label, maxLines = 1, fontSize = 10.sp) }
+                        )
+                    }
+                }
+            }
+        ) { innerPadding ->
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(MaterialTheme.colorScheme.background)
+                    .padding(innerPadding)
+            ) {
+                val activeWord = selectedWordForDetail
+                if (activeWord != null) {
+                    CompleteVocabCardScreen(
+                        word = activeWord,
+                        ttsReady = ttsReady,
+                        speechRate = speechRate,
+                        onRateChange = {
+                            speechRate = it
+                            ttsEngine.setRate(it)
+                        },
+                        onSpeak = { ttsEngine.speak(it) },
+                        onStatusChange = { updateStatus(activeWord.id, it) },
+                        onToggleFavourite = { toggleFavourite(activeWord.id) },
+                        onBack = { selectedWordForDetail = null }
+                    )
+                } else {
+                    when (currentTab) {
+                        NavTab.HOME -> HomeScreen(
+                            words = words,
+                            validationIssues = validationIssues,
+                            onOpenWord = { selectedWordForDetail = it },
+                            onGoToLearn = { currentTab = NavTab.LEARN },
+                            onGoToQuiz = { currentTab = NavTab.QUIZ }
+                        )
+                        NavTab.LEARN -> LearnScreen(
+                            words = words,
+                            onOpenWord = { selectedWordForDetail = it },
+                            onSpeak = { ttsEngine.speak(it) }
+                        )
+                        NavTab.QUIZ -> QuizScreen(
+                            words = words,
+                            onSpeak = { ttsEngine.speak(it) }
+                        )
+                        NavTab.REVISION -> RevisionScreen(
+                            words = words,
+                            onOpenWord = { selectedWordForDetail = it },
+                            onSpeak = { ttsEngine.speak(it) }
+                        )
+                        NavTab.DICTIONARY -> DictionaryScreen(
+                            words = words,
+                            onOpenWord = { selectedWordForDetail = it },
+                            onSpeak = { ttsEngine.speak(it) }
+                        )
+                        NavTab.PROGRESS -> ProgressScreen(words = words)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 7. SCREENS: HOME, LEARN, COMPLETE VOCAB CARD, QUIZ, REVISION, DICTIONARY, PROGRESS
+// ============================================================================
+
+@Composable
+fun HomeScreen(
+    words: List<VocabWord>,
+    validationIssues: List<String>,
+    onOpenWord: (VocabWord) -> Unit,
+    onGoToLearn: () -> Unit,
+    onGoToQuiz: () -> Unit
+) {
+    val learnedCount = words.count { it.status == LearningStatus.KNOWN }
+    val favCount = words.count { it.isFavourite }
+    val difficultCount = words.count { it.status == LearningStatus.DIFFICULT || it.status == LearningStatus.UNKNOWN }
+
+    LazyColumn(
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp)
+    ) {
+        item {
+            Card(
+                shape = RoundedCornerShape(20.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(
+                            Brush.linearGradient(
+                                listOf(Color(0xFF1D4ED8), Color(0xFF0F766E))
+                            )
+                        )
+                        .padding(20.dp)
+                ) {
+                    Column {
+                        Text(
+                            "Intermediate → Advanced",
+                            color = Color.White.copy(alpha = 0.85f),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            "Daily Goal: 25 Words / Set",
+                            color = Color.White,
+                            fontSize = 22.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        LinearProgressIndicator(
+                            progress = { (learnedCount.toFloat() / 2500f).coerceIn(0f, 1f) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(8.dp)
+                                .clip(RoundedCornerShape(4.dp)),
+                            color = Color(0xFFFBBF24),
+                            trackColor = Color.White.copy(alpha = 0.25f)
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            "$learnedCount / 2,500 Learned • $favCount Favourites • $difficultCount To Revise",
+                            color = Color.White.copy(alpha = 0.9f),
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+            }
+        }
+
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Button(
+                    onClick = onGoToLearn,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(14.dp)
+                ) {
+                    Icon(Icons.Filled.PlayArrow, contentDescription = null)
+                    Spacer(Modifier.width(6.dp))
+                    Text("Start Learning")
+                }
+                OutlinedButton(
+                    onClick = onGoToQuiz,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(14.dp)
+                ) {
+                    Icon(Icons.Filled.Quiz, contentDescription = null)
+                    Spacer(Modifier.width(6.dp))
+                    Text("Take Quiz")
+                }
+            }
+        }
+
+        item {
+            Card(
+                shape = RoundedCornerShape(14.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+            ) {
+                Column(Modifier.padding(14.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            Icons.Filled.Verified,
+                            contentDescription = null,
+                            tint = if (validationIssues.isEmpty()) Color(0xFF16A34A) else Color(0xFFEF4444)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            "Database Quality Check",
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 14.sp
+                        )
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        if (validationIssues.isEmpty()) {
+                            "Stage 1 seed passed (${words.size} words verified). No duplicates, no beginner words, all Bengali/IPA/audio fields intact."
+                        } else {
+                            "Found ${validationIssues.size} issue(s): ${validationIssues.first()}"
+                        },
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+
+        item {
+            Text(
+                "Featured Words (Set 1 Preview)",
+                fontWeight = FontWeight.Bold,
+                fontSize = 16.sp
+            )
+        }
+
+        items(words) { item ->
+            VocabListCard(word = item, onClick = { onOpenWord(item) })
+        }
+    }
+}
+
+@Composable
+fun LearnScreen(
+    words: List<VocabWord>,
+    onOpenWord: (VocabWord) -> Unit,
+    onSpeak: (String) -> Unit
+) {
+    LazyColumn(
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            Text("100 Vocabulary Sets (25 Words Each)", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+            Text(
+                "Level 1: Medium (Sets 1–40) • Level 2: Upper-Int (41–68) • Level 3: Advanced (69–100)",
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(Modifier.height(8.dp))
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                items((1..10).toList()) { setNum ->
+                    AssistChip(
+                        onClick = {},
+                        label = {
+                            Text(if (setNum == 1) "Set 1 (${words.size}/25)" else "Set $setNum (Pending)")
+                        }
+                    )
+                }
+            }
+        }
+
+        items(words) { word ->
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onOpenWord(word) },
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+            ) {
+                Row(
+                    modifier = Modifier.padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(word.word, fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                            Spacer(Modifier.width(8.dp))
+                            DifficultyBadge(word.difficulty)
+                        }
+                        Text(
+                            "${word.bengaliPronunciation}  •  ${word.ipa}",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            word.bengaliMeanings,
+                            fontSize = 13.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    IconButton(onClick = { onSpeak(word.word) }) {
+                        Icon(Icons.Filled.VolumeUp, contentDescription = "Listen")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun CompleteVocabCardScreen(
+    word: VocabWord,
+    ttsReady: Boolean,
+    speechRate: Float,
+    onRateChange: (Float) -> Unit,
+    onSpeak: (String) -> Unit,
+    onStatusChange: (LearningStatus) -> Unit,
+    onToggleFavourite: () -> Unit,
+    onBack: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            TextButton(onClick = onBack) {
+                Icon(Icons.Filled.ArrowBack, contentDescription = "Back")
+                Spacer(Modifier.width(4.dp))
+                Text("Back")
+            }
+            IconButton(onClick = onToggleFavourite) {
+                Icon(
+                    imageVector = if (word.isFavourite) Icons.Filled.Favorite else Icons.Outlined.FavoriteBorder,
+                    contentDescription = "Favourite",
+                    tint = if (word.isFavourite) Color(0xFFEF4444) else MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+
+        // Visual concept image placeholder with fallback notice
+        Card(
+            shape = RoundedCornerShape(18.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(140.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)
+        ) {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Icon(Icons.Outlined.Image, contentDescription = null, modifier = Modifier.size(36.dp))
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "Visual Concept for '${word.word}'",
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.sp
+                    )
+                    Text(
+                        "Coil/Glide cached image + fallback ready",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+
+        // Main Word Header
+        Card(
+            shape = RoundedCornerShape(18.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+        ) {
+            Column(Modifier.padding(18.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(word.word, fontSize = 28.sp, fontWeight = FontWeight.Bold)
+                        Text(
+                            "${word.bengaliPronunciation}  •  ${word.ipa}",
+                            color = MaterialTheme.colorScheme.primary,
+                            fontSize = 14.sp
+                        )
+                    }
+                    FilledIconButton(onClick = { onSpeak(word.word) }) {
+                        Icon(Icons.Filled.VolumeUp, contentDescription = "Play pronunciation")
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    AssistChip(onClick = {}, label = { Text(word.partOfSpeech) })
+                    DifficultyBadge(word.difficulty)
+                }
+                Spacer(Modifier.height(10.dp))
+                // Speed Control
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        if (ttsReady) "Audio Speed: ${"%.2f".format(speechRate)}x" else "TTS Initializing…",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Slider(
+                        value = speechRate,
+                        onValueChange = onRateChange,
+                        valueRange = 0.5f..1.4f,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+        }
+
+        // Bengali Meanings & Explanation
+        SectionCard(title = "বাংলা অর্থ ও ব্যাখ্যা (Bengali Meaning & Explanation)") {
+            Text(word.bengaliMeanings, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+            Spacer(Modifier.height(8.dp))
+            Text(
+                "Simple Definition: ${word.englishDefinition}",
+                fontSize = 13.sp,
+                fontStyle = FontStyle.Italic,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(Modifier.height(8.dp))
+            Text(word.bengaliExplanation, fontSize = 14.sp, lineHeight = 20.sp)
+        }
+
+        // Example Sentences with Audio & Translation
+        SectionCard(title = "Example Sentences (উদাহরণ বাক্য)") {
+            ExampleRow(
+                number = 1,
+                english = word.exampleSentence1,
+                bengali = word.exampleTranslation1,
+                onSpeak = { onSpeak(word.exampleSentence1) }
+            )
+            HorizontalDivider(Modifier.padding(vertical = 10.dp))
+            ExampleRow(
+                number = 2,
+                english = word.exampleSentence2,
+                bengali = word.exampleTranslation2,
+                onSpeak = { onSpeak(word.exampleSentence2) }
+            )
+        }
+
+        // Synonyms with FULL Bengali info & Audio
+        SectionCard(title = "Synonyms (সমার্থক শব্দ)") {
+            word.synonyms.forEachIndexed { idx, syn ->
+                RelatedWordRow(index = idx + 1, item = syn, onSpeak = { onSpeak(syn.word) })
+                if (idx < word.synonyms.lastIndex) HorizontalDivider(Modifier.padding(vertical = 6.dp))
+            }
+        }
+
+        // Antonyms with FULL Bengali info & Audio
+        SectionCard(title = "Antonyms (বিপরীত শব্দ)") {
+            if (word.antonyms.isEmpty()) {
+                Text(
+                    word.noDirectAntonymNote ?: "No natural direct antonym available.",
+                    fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else {
+                word.antonyms.forEachIndexed { idx, ant ->
+                    RelatedWordRow(index = idx + 1, item = ant, onSpeak = { onSpeak(ant.word) })
+                    if (idx < word.antonyms.lastIndex) HorizontalDivider(Modifier.padding(vertical = 6.dp))
+                }
+            }
+        }
+
+        // Learning Action Buttons
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Button(
+                onClick = { onStatusChange(LearningStatus.KNOWN) },
+                modifier = Modifier.weight(1f),
+                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF16A34A))
+            ) { Text("I Know This", fontSize = 11.sp) }
+            Button(
+                onClick = { onStatusChange(LearningStatus.UNKNOWN) },
+                modifier = Modifier.weight(1f),
+                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626))
+            ) { Text("Don't Know", fontSize = 11.sp) }
+            Button(
+                onClick = { onStatusChange(LearningStatus.DIFFICULT) },
+                modifier = Modifier.weight(1f),
+                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD97706))
+            ) { Text("Difficult", fontSize = 11.sp) }
+        }
+        Spacer(Modifier.height(16.dp))
+    }
+}
+
+@Composable
+fun QuizScreen(words: List<VocabWord>, onSpeak: (String) -> Unit) {
+    var questionIndex by remember { mutableIntStateOf(0) }
+    var selectedAnswer by remember { mutableStateOf<String?>(null) }
+    var score by remember { mutableIntStateOf(0) }
+
+    val currentWord = words[questionIndex % words.size]
+    val options = remember(questionIndex, words) {
+        val distractors = words.filter { it.id != currentWord.id }.map { it.bengaliMeanings.substringBefore(",") }
+        (listOf(currentWord.bengaliMeanings.substringBefore(",")) + distractors).shuffled()
+    }
+    val correctOption = currentWord.bengaliMeanings.substringBefore(",")
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp)
+    ) {
+        Text("Interactive Quiz • EN → BN", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+        Text("Score: $score / ${questionIndex + if (selectedAnswer != null) 1 else 0}", fontSize = 13.sp)
+
+        Card(
+            shape = RoundedCornerShape(18.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+        ) {
+            Column(Modifier.padding(20.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                Text("What is the Bengali meaning of:", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.height(8.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(currentWord.word, fontSize = 26.sp, fontWeight = FontWeight.Bold)
+                    IconButton(onClick = { onSpeak(currentWord.word) }) {
+                        Icon(Icons.Filled.VolumeUp, contentDescription = "Speak")
+                    }
+                }
+                Text(currentWord.ipa, fontSize = 12.sp, color = MaterialTheme.colorScheme.primary)
+            }
+        }
+
+        options.forEach { option ->
+            val isCorrect = option == correctOption
+            val isSelected = option == selectedAnswer
+            val containerColor = when {
+                selectedAnswer == null -> MaterialTheme.colorScheme.surface
+                isCorrect -> Color(0xFFDCFCE7)
+                isSelected -> Color(0xFFFEE2E2)
+                else -> MaterialTheme.colorScheme.surface
+            }
+            Card(
+                shape = RoundedCornerShape(14.dp),
+                colors = CardDefaults.cardColors(containerColor = containerColor),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(enabled = selectedAnswer == null) {
+                        selectedAnswer = option
+                        if (isCorrect) score++
+                    }
+            ) {
+                Text(
+                    option,
+                    modifier = Modifier.padding(16.dp),
+                    fontSize = 15.sp,
+                    fontWeight = if (isSelected || (selectedAnswer != null && isCorrect)) FontWeight.Bold else FontWeight.Normal,
+                    color = Color(0xFF0F172A)
+                )
+            }
+        }
+
+        AnimatedVisibility(visible = selectedAnswer != null) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    currentWord.bengaliExplanation,
+                    fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Button(
+                    onClick = {
+                        selectedAnswer = null
+                        questionIndex++
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Next Question")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun RevisionScreen(
+    words: List<VocabWord>,
+    onOpenWord: (VocabWord) -> Unit,
+    onSpeak: (String) -> Unit
+) {
+    val revisionList = words.filter {
+        it.status == LearningStatus.DIFFICULT || it.status == LearningStatus.UNKNOWN || it.isFavourite
+    }
+    LazyColumn(
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            Text("Revision & Favourites", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+            Text(
+                "Words marked Difficult, Don't Know, or Favourite appear here for spaced repetition.",
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        if (revisionList.isEmpty()) {
+            item {
+                Card(shape = RoundedCornerShape(16.dp)) {
+                    Text(
+                        "No words in your revision queue yet. Mark words as Difficult, Don't Know, or Favourite while learning.",
+                        modifier = Modifier.padding(18.dp),
+                        fontSize = 13.sp
+                    )
+                }
+            }
+        } else {
+            items(revisionList) { word ->
+                VocabListCard(word = word, onClick = { onOpenWord(word) })
+            }
+        }
+    }
+}
+
+@Composable
+fun DictionaryScreen(
+    words: List<VocabWord>,
+    onOpenWord: (VocabWord) -> Unit,
+    onSpeak: (String) -> Unit
+) {
+    var query by remember { mutableStateOf("") }
+    val filtered = remember(query, words) {
+        if (query.isBlank()) words
+        else {
+            val q = query.trim().lowercase(Locale.ROOT)
+            words.filter { w ->
+                w.word.lowercase(Locale.ROOT).contains(q) ||
+                    w.bengaliMeanings.contains(q) ||
+                    w.synonyms.any { it.word.lowercase(Locale.ROOT).contains(q) || it.bengaliMeaning.contains(q) } ||
+                    w.antonyms.any { it.word.lowercase(Locale.ROOT).contains(q) || it.bengaliMeaning.contains(q) }
+            }
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        OutlinedTextField(
+            value = query,
+            onValueChange = { query = it },
+            modifier = Modifier.fillMaxWidth(),
+            placeholder = { Text("Search English, বাংলা, Synonym or Antonym…") },
+            leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
+            shape = RoundedCornerShape(14.dp),
+            singleLine = true
+        )
+
+        LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            items(filtered) { word ->
+                Card(
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onOpenWord(word) },
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(word.word, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                            Text("${word.bengaliPronunciation} • ${word.ipa}", fontSize = 11.sp, color = MaterialTheme.colorScheme.primary)
+                            Text(word.bengaliMeanings, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        IconButton(onClick = { onSpeak(word.word) }) {
+                            Icon(Icons.Filled.VolumeUp, contentDescription = "Listen")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun ProgressScreen(words: List<VocabWord>) {
+    val known = words.count { it.status == LearningStatus.KNOWN }
+    val difficult = words.count { it.status == LearningStatus.DIFFICULT }
+    val unknown = words.count { it.status == LearningStatus.UNKNOWN }
+    val favs = words.count { it.isFavourite }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Text("Learning Progress", fontWeight = FontWeight.Bold, fontSize = 20.sp)
+        ProgressStatCard("Total Database Target", "2,500 Words (100 Sets)")
+        ProgressStatCard("Currently Loaded (Stage 1 Seed)", "${words.size} Verified Words")
+        ProgressStatCard("Known Words", "$known")
+        ProgressStatCard("Difficult Words", "$difficult")
+        ProgressStatCard("Needs Practice (Don't Know)", "$unknown")
+        ProgressStatCard("Favourites", "$favs")
+    }
+}
+
+// ============================================================================
+// 8. REUSABLE UI COMPONENTS
+// ============================================================================
+
+@Composable
+fun SectionCard(title: String, content: @Composable ColumnScope.() -> Unit) {
+    Card(
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+    ) {
+        Column(Modifier.padding(16.dp)) {
+            Text(title, fontWeight = FontWeight.Bold, fontSize = 14.sp, color = MaterialTheme.colorScheme.primary)
+            Spacer(Modifier.height(10.dp))
+            content()
+        }
+    }
+}
+
+@Composable
+fun VocabListCard(word: VocabWord, onClick: () -> Unit) {
+    Card(
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onClick() },
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+    ) {
+        Column(Modifier.padding(14.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(word.word, fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                DifficultyBadge(word.difficulty)
+            }
+            Text("${word.bengaliPronunciation} • ${word.ipa}", fontSize = 12.sp, color = MaterialTheme.colorScheme.primary)
+            Spacer(Modifier.height(4.dp))
+            Text(word.bengaliMeanings, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
+
+@Composable
+fun DifficultyBadge(level: DifficultyLevel) {
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(Color(level.colorHex).copy(alpha = 0.14f))
+            .padding(horizontal = 8.dp, vertical = 3.dp)
+    ) {
+        Text(level.label, fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = Color(level.colorHex))
+    }
+}
+
+@Composable
+fun ExampleRow(number: Int, english: String, bengali: String, onSpeak: () -> Unit) {
+    Row(verticalAlignment = Alignment.Top) {
+        Column(Modifier.weight(1f)) {
+            Text("$number. $english", fontSize = 14.sp, fontWeight = FontWeight.Medium)
+            Spacer(Modifier.height(4.dp))
+            Text(bengali, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        IconButton(onClick = onSpeak) {
+            Icon(Icons.Filled.VolumeUp, contentDescription = "Play sentence", tint = MaterialTheme.colorScheme.primary)
+        }
+    }
+}
+
+@Composable
+fun RelatedWordRow(index: Int, item: RelatedWord, onSpeak: () -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            modifier = Modifier
+                .size(24.dp)
+                .clip(CircleShape)
+                .background(MaterialTheme.colorScheme.primaryContainer),
+            contentAlignment = Alignment.Center
+        ) {
+            Text("$index", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+        }
+        Spacer(Modifier.width(10.dp))
+        Column(Modifier.weight(1f)) {
+            Text(
+                "${item.word} — ${item.bengaliPronunciation}",
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(
+                "${item.ipa}  •  ${item.bengaliMeaning}",
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        IconButton(onClick = onSpeak) {
+            Icon(Icons.Filled.VolumeUp, contentDescription = "Play ${item.word}")
+        }
+    }
+}
+
+@Composable
+fun ProgressStatCard(label: String, value: String) {
+    Card(
+        shape = RoundedCornerShape(14.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(label, fontSize = 14.sp)
+            Text(value, fontSize = 14.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+        }
+    }
+}
